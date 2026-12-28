@@ -6,11 +6,13 @@ use axum::{Json, Router, routing};
 use axum_prometheus::PrometheusMetricLayer;
 use futures::{StreamExt, future};
 use gitops_operator::configuration::{Entry, ReconcileResult, status_report};
+use gitops_operator::git::configure_timeouts;
 use gitops_operator::telemetry::init_subscriber;
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::runtime::{WatchStreamExt, reflector, watcher};
 use kube::{Api, Client, ResourceExt};
 use serde_json::json;
+use tokio::signal::unix::{SignalKind, signal};
 use tower_http::trace::TraceLayer;
 use tracing::Level;
 use tracing::{debug, info, instrument, warn};
@@ -19,7 +21,7 @@ use uuid::Uuid;
 type Cache = reflector::Store<Deployment>;
 
 #[global_allocator]
-static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 // - GET /reconcile
 #[tracing::instrument(
@@ -67,12 +69,23 @@ async fn health(State(store): State<Cache>) -> Json<serde_json::Value> {
     }))
 }
 
+/// Resolves on SIGTERM. As PID 1 in the container the process has no default
+/// handler, so without this every rollout ends in a SIGKILL.
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        terminate.recv().await;
+        info!("Received SIGTERM, shutting down");
+    })
+}
+
 #[instrument]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_subscriber("gitops-operator".into(), "debug,tower_http=debug".into());
 
     info!("Starting gitops-operator");
+    configure_timeouts()?;
 
     let client = Client::try_default().await?;
     let api: Api<Deployment> = Api::all(client);
@@ -116,7 +129,9 @@ async fn main() -> anyhow::Result<()> {
         .layer(prometheus_layer);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await?;
-    axum::serve(listener, app.into_make_service()).await?;
+    axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(shutdown_signal()?)
+        .await?;
 
     Ok(())
 }

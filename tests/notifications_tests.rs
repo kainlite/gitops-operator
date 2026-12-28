@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use gitops_operator::notifications::send;
+    use gitops_operator::notifications::{HttpNotificationSender, send};
+    use gitops_operator::traits::NotificationSender;
     use wiremock::matchers::{body_json_string, header, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -52,5 +53,21 @@ mod tests {
         let result = send("test message", None).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_sender_reports_rejection_without_leaking_the_webhook() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&mock_server)
+            .await;
+
+        let endpoint = format!("{}/services/secret-token", mock_server.uri());
+        let error = HttpNotificationSender::new()
+            .send("test message", &endpoint)
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:?}").contains("secret-token"), "{error:?}");
     }
 }

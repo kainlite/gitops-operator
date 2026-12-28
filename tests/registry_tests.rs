@@ -401,4 +401,54 @@ mod tests {
         let token = checker.get_bearer_token(&challenge).await;
         assert!(token.is_err());
     }
+
+    /// GHCR answers 404 for a published multi-arch image unless the request
+    /// accepts OCI indexes, which made every image look missing.
+    #[tokio::test]
+    async fn test_check_image_accepts_multi_arch_manifests() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/v2/org/app/manifests/abc123"))
+            .respond_with(|request: &wiremock::Request| {
+                let accepts_index = request.headers.get_all("accept").iter().any(|v| {
+                    v.to_str()
+                        .unwrap()
+                        .contains("application/vnd.oci.image.index.v1+json")
+                });
+                ResponseTemplate::new(if accepts_index { 200 } else { 404 })
+            })
+            .mount(&mock_server)
+            .await;
+
+        let checker = RegistryChecker::new(mock_server.uri(), None).await.unwrap();
+        assert!(checker.check_image("org/app", "abc123").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_get_bearer_token_accepts_access_token_only() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "t"})))
+            .mount(&mock_server)
+            .await;
+
+        let challenge = AuthChallenge {
+            realm: mock_server.uri() + "/token",
+            service: "s".to_string(),
+            scope: "repository:org/app:pull".to_string(),
+        };
+        let checker = RegistryChecker::new(mock_server.uri(), None).await.unwrap();
+        assert_eq!(checker.get_bearer_token(&challenge).await.unwrap(), "t");
+    }
+
+    #[test]
+    fn test_registry_host() {
+        assert_eq!(registry_host("https://ghcr.io"), "ghcr.io");
+        assert_eq!(
+            registry_host("https://index.docker.io/v1/"),
+            "index.docker.io"
+        );
+        assert_eq!(registry_host("http://localhost:5000/"), "localhost:5000");
+    }
 }

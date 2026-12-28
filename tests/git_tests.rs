@@ -377,20 +377,8 @@ mod tests {
         )
         .unwrap();
 
-        let short_commit_id = get_latest_commit(
-            repo_path,
-            "master",
-            "short",
-            "aHR0cHM6Ly93d3cueW91dHViZS5jb20vd2F0Y2g/dj1kUXc0dzlXZ1hjUQ==",
-        )
-        .unwrap();
-        let long_commit_id = get_latest_commit(
-            repo_path,
-            "master",
-            "long",
-            "aHR0cHM6Ly93d3cueW91dHViZS5jb20vd2F0Y2g/dj1kUXc0dzlXZ1hjUQ==",
-        )
-        .unwrap();
+        let short_commit_id = get_latest_commit(repo_path, "master", "short").unwrap();
+        let long_commit_id = get_latest_commit(repo_path, "master", "long").unwrap();
 
         println!("Short commit ID: {}", short_commit_id);
         println!("Long commit ID: {}", long_commit_id);
@@ -405,5 +393,151 @@ mod tests {
             40,
             "Long commit ID should be 40 characters long"
         );
+    }
+
+    const KEY: &str = "unused-for-file-urls";
+
+    fn head_sha(dir: &Path) -> String {
+        let repo = Repository::open(dir).unwrap();
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
+        commit.id().to_string()
+    }
+
+    /// Source repository, its bare remote, and a path for the operator's clone.
+    fn remote_with_clone_path() -> (TestRepo, TempDir, TempDir, String) {
+        let source = TestRepo::new();
+        let bare = source.create_bare_clone();
+        let cache = TempDir::new().unwrap();
+        let url = format!("file://{}", bare.path().to_str().unwrap());
+        (source, bare, cache, url)
+    }
+
+    #[test]
+    fn test_sync_follows_force_pushed_branch() {
+        let (source, _bare, cache, url) = remote_with_clone_path();
+        let clone = cache.path().join("clone");
+        source.add_and_commit_file("a.txt", "a", "will be rewritten");
+        TestRepo::git_command(&["push", "origin", "master"], &source.dir);
+        clone_or_update_repo(&url, clone.clone(), "master", KEY).unwrap();
+
+        TestRepo::git_command(&["reset", "--hard", "HEAD~1"], &source.dir);
+        source.add_and_commit_file("b.txt", "b", "rewritten");
+        TestRepo::git_command(&["push", "--force", "origin", "master"], &source.dir);
+        clone_or_update_repo(&url, clone.clone(), "master", KEY).unwrap();
+
+        assert_eq!(head_sha(&clone), head_sha(source.dir.path()));
+        assert!(clone.join("b.txt").exists());
+        assert!(!clone.join("a.txt").exists());
+    }
+
+    #[test]
+    fn test_first_clone_checks_out_the_observed_branch() {
+        let (source, _bare, cache, url) = remote_with_clone_path();
+        let clone = cache.path().join("clone");
+        TestRepo::git_command(&["checkout", "-b", "develop"], &source.dir);
+        source.add_and_commit_file("develop.txt", "x", "only on develop");
+        TestRepo::git_command(&["push", "origin", "develop"], &source.dir);
+
+        clone_or_update_repo(&url, clone.clone(), "develop", KEY).unwrap();
+
+        assert!(clone.join("develop.txt").exists());
+        assert_eq!(
+            get_latest_commit(&clone, "develop", "long").unwrap(),
+            head_sha(source.dir.path())
+        );
+    }
+
+    #[test]
+    fn test_changed_repository_url_replaces_the_cached_clone() {
+        let (_first, _bare1, cache, url1) = remote_with_clone_path();
+        let (second, _bare2, _cache2, url2) = remote_with_clone_path();
+        second.add_and_commit_file("second.txt", "2", "second repo");
+        TestRepo::git_command(&["push", "origin", "master"], &second.dir);
+
+        let clone = cache.path().join("clone");
+        clone_or_update_repo(&url1, clone.clone(), "master", KEY).unwrap();
+        clone_or_update_repo(&url2, clone.clone(), "master", KEY).unwrap();
+
+        assert!(clone.join("second.txt").exists());
+    }
+
+    #[test]
+    fn test_missing_branch_is_an_error() {
+        let (_source, _bare, cache, url) = remote_with_clone_path();
+        let clone = cache.path().join("clone");
+        assert!(clone_or_update_repo(&url, clone, "no-such-branch", KEY).is_err());
+    }
+
+    #[test]
+    fn test_push_rejected_by_the_server_is_an_error() {
+        use std::io::{Read, Write};
+
+        // Smart-HTTP remote that accepts the pack but refuses the ref, which is
+        // how GitHub answers a push to a protected branch.
+        let (source, _bare, _cache, _url) = remote_with_clone_path();
+        let old = head_sha(source.dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let pkt = |line: &str| format!("{:04x}{line}", line.len() + 4);
+        let refs = format!(
+            "{}0000{}0000",
+            pkt("# service=git-receive-pack\n"),
+            pkt(&format!("{old} refs/heads/master\0report-status\n"))
+        );
+        let report = format!(
+            "{}{}0000",
+            pkt("unpack ok\n"),
+            pkt("ng refs/heads/master protected branch hook declined\n")
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(300)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 8192];
+                while let Ok(read @ 1..) = stream.read(&mut chunk) {
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let (kind, body) = if request.starts_with(b"GET") {
+                    ("advertisement", &refs)
+                } else {
+                    ("result", &report)
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-{kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let url = format!("http://{address}/repo.git");
+        source.repo.remote_set_url("origin", &url).unwrap();
+        fs::write(source.dir.path().join("change.txt"), "x").unwrap();
+
+        let error = stage_and_push_changes(&source.repo, "refused", "master", KEY).unwrap_err();
+        assert!(
+            error.message().contains("protected branch hook declined"),
+            "{error}"
+        );
+    }
+
+    /// git2 has no transports by default, and every other test uses `file://`,
+    /// so a build that cannot reach any real remote went unnoticed for months.
+    #[test]
+    fn test_ssh_and_https_transports_are_compiled_in() {
+        let cache = TempDir::new().unwrap();
+        for scheme in ["ssh://git@", "https://"] {
+            let url = format!("{scheme}127.0.0.1:1/org/repo.git");
+            let error = clone_or_update_repo(&url, cache.path().join("clone"), "master", KEY)
+                .err()
+                .expect("nothing listens on port 1");
+            assert!(
+                !error.message().contains("unsupported URL protocol"),
+                "{url}: {error}"
+            );
+        }
     }
 }

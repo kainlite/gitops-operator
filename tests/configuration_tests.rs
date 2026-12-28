@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use gitops_operator::configuration::{
-        Action, Config, Entry, Status, build_container_image, status_report,
+        Action, Config, Entry, Status, build_container_image, registry_repository, status_report,
     };
     use k8s_openapi::api::apps::v1::Deployment;
     use std::collections::BTreeMap;
@@ -32,7 +32,7 @@ mod tests {
                 annotations: Some(annotations),
                 ..ObjectMeta::default()
             },
-            spec: Some(DeploymentSpec {
+            spec: DeploymentSpec {
                 template: PodTemplateSpec {
                     spec: Some(PodSpec {
                         containers: vec![container],
@@ -41,7 +41,7 @@ mod tests {
                     ..PodTemplateSpec::default()
                 },
                 ..DeploymentSpec::default()
-            }),
+            },
             ..Deployment::default()
         }
     }
@@ -264,7 +264,7 @@ mod tests {
                 annotations: Some(annotations),
                 ..ObjectMeta::default()
             },
-            spec: Some(DeploymentSpec {
+            spec: DeploymentSpec {
                 template: PodTemplateSpec {
                     spec: Some(PodSpec {
                         containers: vec![Container {
@@ -277,7 +277,7 @@ mod tests {
                     ..PodTemplateSpec::default()
                 },
                 ..DeploymentSpec::default()
-            }),
+            },
             ..Deployment::default()
         };
 
@@ -298,7 +298,7 @@ mod tests {
                 annotations: Some(annotations),
                 ..ObjectMeta::default()
             },
-            spec: Some(DeploymentSpec {
+            spec: DeploymentSpec {
                 template: PodTemplateSpec {
                     spec: Some(PodSpec {
                         containers: vec![], // Empty containers
@@ -307,7 +307,7 @@ mod tests {
                     ..PodTemplateSpec::default()
                 },
                 ..DeploymentSpec::default()
-            }),
+            },
             ..Deployment::default()
         };
 
@@ -710,7 +710,7 @@ mod tests {
                 annotations: Some(annotations),
                 ..ObjectMeta::default()
             },
-            spec: Some(DeploymentSpec {
+            spec: DeploymentSpec {
                 template: PodTemplateSpec {
                     spec: Some(PodSpec {
                         containers: vec![
@@ -730,12 +730,84 @@ mod tests {
                     ..PodTemplateSpec::default()
                 },
                 ..DeploymentSpec::default()
-            }),
+            },
             ..Deployment::default()
         };
 
         let entry = Entry::new(&deployment).expect("entry");
         assert_eq!(entry.container, "ghcr.io/org/app");
         assert_eq!(entry.version, "abc1234");
+    }
+
+    #[test]
+    fn test_registry_repository_drops_the_registry_host() {
+        // The tr deployment sets image_name with the host included.
+        for image_name in ["ghcr.io/kainlite/tr", "kainlite/tr"] {
+            assert_eq!(
+                registry_repository("https://ghcr.io", image_name),
+                "kainlite/tr"
+            );
+        }
+        assert_eq!(
+            registry_repository("https://index.docker.io/v1/", "org/app"),
+            "org/app"
+        );
+    }
+
+    #[test]
+    fn test_entry_parses_image_with_registry_port() {
+        let deployment = create_test_deployment(
+            "app",
+            "default",
+            "localhost:5000/org/app:abc1234",
+            minimal_annotations(true),
+        );
+        let entry = Entry::new(&deployment).expect("entry");
+        assert_eq!(entry.container, "localhost:5000/org/app");
+        assert_eq!(entry.version, "abc1234");
+    }
+
+    #[test]
+    fn test_checkout_path_is_unique_per_namespace() {
+        let entry = |namespace: &str| {
+            let mut annotations = minimal_annotations(true);
+            annotations.insert(
+                "gitops.operator.observe_branch".to_string(),
+                "feature/x".to_string(),
+            );
+            Entry::new(&create_test_deployment(
+                "app",
+                namespace,
+                "org/app:1",
+                annotations,
+            ))
+            .unwrap()
+        };
+        assert_eq!(entry("a").checkout_path("app"), "/tmp/app_a_app_feature_x");
+        assert_ne!(
+            entry("a").checkout_path("app"),
+            entry("b").checkout_path("app")
+        );
+    }
+
+    /// Annotations exactly as they are on the deployments running in-cluster.
+    #[test]
+    fn test_production_manifests_are_tracked() {
+        for (manifest, container) in [
+            (
+                include_str!("fixtures/gitops-operator-deployment.yaml"),
+                "ghcr.io/kainlite/gitops-operator",
+            ),
+            (
+                include_str!("fixtures/tr-deployment.yaml"),
+                "ghcr.io/kainlite/tr",
+            ),
+        ] {
+            let deployment: Deployment = serde_norway::from_str(manifest).unwrap();
+            let entry = Entry::new(&deployment).expect("tracked");
+            assert!(entry.config.enabled);
+            assert_eq!(entry.container, container);
+            assert_eq!(entry.version.len(), 40);
+        }
     }
 }

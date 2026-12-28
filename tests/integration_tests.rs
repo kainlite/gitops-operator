@@ -270,7 +270,7 @@ spec:
                 annotations: Some(annotations),
                 ..ObjectMeta::default()
             },
-            spec: Some(k8s_openapi::api::apps::v1::DeploymentSpec {
+            spec: k8s_openapi::api::apps::v1::DeploymentSpec {
                 template: PodTemplateSpec {
                     spec: Some(PodSpec {
                         containers: vec![Container {
@@ -283,7 +283,7 @@ spec:
                     ..PodTemplateSpec::default()
                 },
                 ..k8s_openapi::api::apps::v1::DeploymentSpec::default()
-            }),
+            },
             ..Deployment::default()
         }
     }
@@ -313,24 +313,25 @@ spec:
         assert_eq!(entry.config.namespace, "default");
 
         // Clone repositories for verification
-        let app_link_path = format!("/tmp/app-{}-master", entry.name);
-        let manifest_link_path = format!("/tmp/manifest-{}-master", entry.name);
+        let app_link_path = entry.checkout_path("app");
+        let manifest_link_path = entry.checkout_path("manifest");
 
         // Clean up possible lingering directories
         fs::remove_dir_all(&app_link_path).ok();
         fs::remove_dir_all(&manifest_link_path).ok();
 
         // Clone both repositories to verify setup
-        clone_repo(&repos.get_app_url(), &app_link_path, "master", ssh_key);
+        clone_repo(&repos.get_app_url(), &app_link_path, "master", ssh_key).unwrap();
         clone_repo(
             &repos.get_manifest_url(),
             &manifest_link_path,
             "master",
             ssh_key,
-        );
+        )
+        .unwrap();
 
         // Get latest commit
-        let latest_commit = get_latest_commit(Path::new(&app_link_path), "master", "long", ssh_key)
+        let latest_commit = get_latest_commit(Path::new(&app_link_path), "master", "long")
             .expect("Failed to get latest commit");
         dbg!(&latest_commit);
 
@@ -392,24 +393,25 @@ spec:
         assert_eq!(entry.config.namespace, "default");
 
         // Clone repositories for verification
-        let app_link_path = format!("/tmp/app-{}-master", entry.name);
-        let manifest_link_path = format!("/tmp/manifest-{}-master", entry.name);
+        let app_link_path = entry.checkout_path("app");
+        let manifest_link_path = entry.checkout_path("manifest");
 
         // Clean up possible lingering directories
         fs::remove_dir_all(&app_link_path).ok();
         fs::remove_dir_all(&manifest_link_path).ok();
 
         // Clone both repositories
-        clone_repo(&repos.get_app_url(), &app_link_path, "master", ssh_key);
+        clone_repo(&repos.get_app_url(), &app_link_path, "master", ssh_key).unwrap();
         clone_repo(
             &repos.get_manifest_url(),
             &manifest_link_path,
             "master",
             ssh_key,
-        );
+        )
+        .unwrap();
 
         // Get latest commit
-        let latest_commit = get_latest_commit(Path::new(&app_link_path), "master", "long", ssh_key)
+        let latest_commit = get_latest_commit(Path::new(&app_link_path), "master", "long")
             .expect("Failed to get latest commit");
 
         // Verify we got a valid commit hash
@@ -467,8 +469,8 @@ spec:
 
         let entry = Entry::new(&deployment).expect("Failed to create entry");
 
-        let app_link_path = format!("/tmp/app-{}-master", entry.name);
-        let manifest_link_path = format!("/tmp/manifest-{}-master", entry.name);
+        let app_link_path = entry.checkout_path("app");
+        let manifest_link_path = entry.checkout_path("manifest");
         fs::remove_dir_all(&app_link_path).ok();
         fs::remove_dir_all(&manifest_link_path).ok();
 
@@ -497,5 +499,132 @@ spec:
         assert!(entry.config.enabled);
         assert_eq!(entry.config.image_name, "test-app");
         assert_eq!(entry.config.deployment_path, "deployments/app.yaml");
+    }
+
+    struct RecordingChecker {
+        found: bool,
+        queries: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ImageChecker for RecordingChecker {
+        async fn check_image(&self, image: &str, tag: &str) -> Result<bool> {
+            self.queries.lock().unwrap().push(format!("{image}:{tag}"));
+            Ok(self.found)
+        }
+    }
+
+    #[async_trait]
+    impl ImageCheckerFactory for RecordingChecker {
+        async fn create(&self, _: &str, _: Option<String>) -> Result<Box<dyn ImageChecker>> {
+            Ok(Box::new(RecordingChecker {
+                found: self.found,
+                queries: self.queries.clone(),
+            }))
+        }
+    }
+
+    /// Reconcile once with extra annotations against `repos`. Returns the result
+    /// and the images looked up in the registry.
+    async fn reconcile_with(
+        repos: &TestRepos,
+        annotations: &[(&str, &str)],
+        image_found: bool,
+    ) -> (gitops_operator::configuration::ReconcileResult, Vec<String>) {
+        let mut deployment =
+            create_test_deployment_with_repos(&repos.get_app_url(), &repos.get_manifest_url());
+        for (key, value) in annotations {
+            deployment
+                .metadata
+                .annotations
+                .as_mut()
+                .unwrap()
+                .insert(format!("gitops.operator.{key}"), value.to_string());
+        }
+        let queries = Arc::new(std::sync::Mutex::new(vec![]));
+        let processor = DeploymentProcessor::new(
+            Arc::new(MockSecretProvider::new("unused-for-file-urls")),
+            Arc::new(RecordingChecker {
+                found: image_found,
+                queries: queries.clone(),
+            }),
+            Arc::new(MockNotificationSender),
+        );
+        let entry = Entry::new(&deployment).unwrap();
+        let result = processor.process(&entry).await;
+        for kind in ["app", "manifest"] {
+            fs::remove_dir_all(entry.checkout_path(kind)).ok();
+        }
+        let queries = queries.lock().unwrap().clone();
+        (result, queries)
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_reconcile_pushes_only_the_new_tag() {
+        let repos = TestRepos::new();
+        let manifests = repos.manifest_bare.path();
+        let before = git(manifests, &["show", "master:deployments/app.yaml"]);
+        let app_sha = git(repos.app_bare.path(), &["rev-parse", "master"]);
+
+        let (result, queries) = reconcile_with(&repos, &[], true).await;
+
+        assert_eq!(result.action, Action::Patched, "{}", result.message);
+        let old_sha = "cdea6a753ce3867ab4938088f538338d1e025d7d";
+        assert_eq!(result.from_sha.as_deref(), Some(old_sha));
+        assert_eq!(result.to_sha.as_deref(), Some(app_sha.trim()));
+        assert_eq!(queries, [format!("test-app:{}", app_sha.trim())]);
+        assert_eq!(
+            git(manifests, &["show", "master:deployments/app.yaml"]),
+            before.replace(old_sha, app_sha.trim())
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_reconcile_does_not_patch_until_the_image_exists() {
+        let repos = TestRepos::new();
+        let manifests = repos.manifest_bare.path();
+        let before = git(manifests, &["rev-parse", "master"]);
+
+        let (result, _) = reconcile_with(&repos, &[], false).await;
+
+        assert_eq!(result.status, Status::Failure);
+        assert!(result.message.contains("not found in registry"));
+        assert_eq!(git(manifests, &["rev-parse", "master"]), before);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_reconcile_fails_on_wrong_deployment_path() {
+        // Regression: an unreadable manifest used to be reported as up to date.
+        let repos = TestRepos::new();
+        for path in ["does/not/exist.yaml", "../../etc/passwd"] {
+            let (result, _) = reconcile_with(&repos, &[("deployment_path", path)], true).await;
+            assert_eq!(result.status, Status::Failure, "{path}: {}", result.message);
+            assert!(result.message.contains(path), "{}", result.message);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_reconcile_fails_when_a_repository_cannot_be_synced() {
+        let repos = TestRepos::new();
+        let missing = "file:///nonexistent/repo";
+        for key in ["app_repository", "manifest_repository"] {
+            let (result, _) = reconcile_with(&repos, &[(key, missing)], true).await;
+            assert_eq!(result.status, Status::Failure);
+            assert!(result.message.contains(missing), "{}", result.message);
+        }
     }
 }

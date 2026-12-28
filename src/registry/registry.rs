@@ -10,11 +10,22 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Duration;
 use tracing::{error, info};
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Registries answer 404 for an existing tag when its manifest type is not
+/// accepted, so every type an image can be published as has to be listed.
+const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
+     application/vnd.oci.image.manifest.v1+json, \
+     application/vnd.docker.distribution.manifest.list.v2+json, \
+     application/vnd.docker.distribution.manifest.v2+json";
+
+/// The token spec allows either field name; some registries send only one.
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
-    token: String,
+    token: Option<String>,
     access_token: Option<String>,
 }
 
@@ -74,6 +85,7 @@ impl RegistryChecker {
         info!("Creating HTTP client for registry checks");
         let client = Client::builder()
             .default_headers(headers)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .context("Failed to create HTTP client")?;
 
@@ -128,7 +140,10 @@ impl RegistryChecker {
         }
 
         let token_response: TokenResponse = response.json().await?;
-        Ok(token_response.access_token.unwrap_or(token_response.token))
+        token_response
+            .access_token
+            .or(token_response.token)
+            .context("Registry token response contained no token")
     }
 
     #[tracing::instrument(name = "check_image", skip(self), fields())]
@@ -143,15 +158,11 @@ impl RegistryChecker {
         info!("Checking image: {}", url);
 
         // First request - might result in 401 with auth challenge
-        let response = self
-            .client
-            .head(&url)
-            .header(
-                AUTHORIZATION,
-                self.auth_token.as_ref().unwrap_or(&String::new()),
-            )
-            .send()
-            .await?;
+        let mut request = self.client.head(&url).header(ACCEPT, MANIFEST_TYPES);
+        if let Some(auth_token) = &self.auth_token {
+            request = request.header(AUTHORIZATION, auth_token);
+        }
+        let response = request.send().await?;
 
         if response.status().as_u16() == 401
             && let Some(auth_header) = response.headers().get(WWW_AUTHENTICATE)
@@ -165,6 +176,7 @@ impl RegistryChecker {
             let response = self
                 .client
                 .head(&url)
+                .header(ACCEPT, MANIFEST_TYPES)
                 .header(AUTHORIZATION, auth_value)
                 .send()
                 .await?;
@@ -175,6 +187,16 @@ impl RegistryChecker {
 
         Ok(response.status().is_success())
     }
+}
+
+/// Hostname (and port) of a registry URL, e.g. `https://ghcr.io/v2/` -> `ghcr.io`.
+pub fn registry_host(registry_url: &str) -> &str {
+    registry_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
 }
 
 /// Extract the basic-auth token for a given registry from a parsed
@@ -192,13 +214,7 @@ pub fn extract_auth_from_dockerconfig(config_json: &str, registry_url: &str) -> 
         .get("auths")
         .ok_or_else(|| anyhow::anyhow!("'auths' field not found in dockerconfigjson"))?;
 
-    let bare_host = registry_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or("");
+    let bare_host = registry_host(registry_url);
 
     let auth = auths
         .get(registry_url)

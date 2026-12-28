@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
+use std::time::Duration;
 use tracing::{info, warn};
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +59,7 @@ impl GitHubBuildChecker {
 
     pub fn with_api_base(token: String, api_base: String) -> Result<Self> {
         let client = Client::builder()
+            .timeout(Duration::from_secs(30))
             .build()
             .context("Failed to create HTTP client for GitHub API")?;
 

@@ -1,11 +1,29 @@
 use crate::git::utils::create_signature;
 use git2::{
-    Cred, Error as GitError, FetchOptions, RemoteCallbacks, Repository, build::RepoBuilder,
+    Cred, Error as GitError, FetchOptions, RemoteCallbacks, Repository, ResetType,
+    build::RepoBuilder,
 };
 
 use std::path::{Path, PathBuf};
 
-use tracing::{debug, error, info, warn};
+use tracing::{info, warn};
+
+const CONNECT_TIMEOUT_MS: i32 = 30_000;
+const SERVER_TIMEOUT_MS: i32 = 60_000;
+const MAX_CREDENTIAL_ATTEMPTS: u32 = 3;
+
+/// Bound every git network operation. libgit2 waits forever by default, so an
+/// unresponsive remote would stall reconciliation until the pod is restarted.
+///
+/// Must be called once at startup, before any other git operation.
+pub fn configure_timeouts() -> Result<(), GitError> {
+    // SAFETY: these mutate libgit2 globals without synchronisation; callers run
+    // this at startup, before any thread uses libgit2.
+    unsafe {
+        git2::opts::set_server_connect_timeout_in_milliseconds(CONNECT_TIMEOUT_MS)?;
+        git2::opts::set_server_timeout_in_milliseconds(SERVER_TIMEOUT_MS)
+    }
+}
 
 pub trait DefaultCallbacks<'a> {
     fn prepare_callbacks(&mut self, ssh_key: String) -> &Self;
@@ -13,50 +31,42 @@ pub trait DefaultCallbacks<'a> {
 
 impl<'a> DefaultCallbacks<'a> for RemoteCallbacks<'a> {
     fn prepare_callbacks(&mut self, ssh_key: String) -> &Self {
+        // libgit2 re-invokes this callback with the same rejected key until the
+        // server hangs up, which stalls the pass and hides the real error.
+        let mut attempts = 0;
         self.credentials(move |_url, username_from_url, _allowed_types| {
+            attempts += 1;
+            if attempts > MAX_CREDENTIAL_ATTEMPTS {
+                return Err(GitError::from_str("SSH key was rejected by the remote"));
+            }
             Cred::ssh_key_from_memory(username_from_url.unwrap_or("git"), None, &ssh_key, None)
         });
         self
     }
 }
 
-fn normal_merge(
-    repo: &Repository,
-    local: &git2::AnnotatedCommit,
-    remote: &git2::AnnotatedCommit,
-) -> Result<(), git2::Error> {
-    let local_tree = repo.find_commit(local.id())?.tree()?;
-    let remote_tree = repo.find_commit(remote.id())?.tree()?;
-    let ancestor = repo
-        .find_commit(repo.merge_base(local.id(), remote.id())?)?
-        .tree()?;
-    let mut idx = repo.merge_trees(&ancestor, &local_tree, &remote_tree, None)?;
+fn fetch_options(ssh_key: &str) -> FetchOptions<'static> {
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.prepare_callbacks(ssh_key.to_string());
 
-    if idx.has_conflicts() {
-        warn!("Merge conflicts detected...");
-        repo.checkout_index(Some(&mut idx), None)?;
-        return Ok(());
-    }
-    let result_tree = repo.find_tree(idx.write_tree_to(repo)?)?;
-    // now create the merge commit
-    let msg = format!("Merge: {} into {}", remote.id(), local.id());
-    let sig = repo.signature()?;
-    let local_commit = repo.find_commit(local.id())?;
-    let remote_commit = repo.find_commit(remote.id())?;
-    // Do our merge commit and set current branch head to that commit.
-    let _merge_commit = repo.commit(
-        Some("HEAD"),
-        &sig,
-        &sig,
-        &msg,
-        &result_tree,
-        &[&local_commit, &remote_commit],
-    )?;
-    // Set working tree to match head.
-    repo.checkout_head(None)?;
-    Ok(())
+    let mut options = FetchOptions::new();
+    options.remote_callbacks(callbacks);
+    options.download_tags(git2::AutotagOption::All);
+    options
 }
 
+/// Open a cached clone, but only if it still points at `url`. The annotation may
+/// have been changed to another repository since the clone was made.
+fn open_cached_repo(url: &str, repo_path: &Path) -> Option<Repository> {
+    let repo = Repository::open(repo_path).ok()?;
+    let same_origin = repo
+        .find_remote("origin")
+        .is_ok_and(|remote| remote.url_bytes() == url.as_bytes());
+    same_origin.then_some(repo)
+}
+
+/// Clone `url` (or reuse the cached clone at `repo_path`) and make its working
+/// tree an exact copy of `branch` on the remote.
 pub fn clone_or_update_repo(
     url: &str,
     repo_path: PathBuf,
@@ -65,130 +75,42 @@ pub fn clone_or_update_repo(
 ) -> Result<Repository, GitError> {
     info!("Cloning or updating repository from: {}", &url);
 
-    let mut callbacks = RemoteCallbacks::new();
-    callbacks.prepare_callbacks(ssh_key.to_string());
+    let repo = match open_cached_repo(url, &repo_path) {
+        Some(repo) => repo,
+        None => {
+            if repo_path.exists() {
+                warn!(
+                    "Discarding unusable or outdated clone: {}",
+                    &repo_path.display()
+                );
+                std::fs::remove_dir_all(&repo_path).map_err(|e| {
+                    GitError::from_str(&format!("Failed to remove {}: {e}", repo_path.display()))
+                })?;
+            }
+            RepoBuilder::new()
+                .fetch_options(fetch_options(ssh_key))
+                .clone(url, &repo_path)?
+        }
+    };
 
-    // Prepare fetch options
-    let mut fetch_options = FetchOptions::new();
-    fetch_options.remote_callbacks(callbacks);
-    fetch_options.download_tags(git2::AutotagOption::All);
-
-    // Check if repository already exists
-    if repo_path.exists() {
-        info!(
-            "Repository already exists ({}), pulling...",
-            &repo_path.display()
-        );
-
-        // Open existing repository
-        let repo = Repository::open(&repo_path)?;
-
-        // Fetch changes
-        fetch_existing_repo(&repo, &mut fetch_options, branch)?;
-        pull_repo(&repo, branch)?;
-
-        // Pull changes (merge)
-        Ok(repo)
-    } else {
-        info!(
-            "Repository does not exist, cloning: {}",
-            &repo_path.display()
-        );
-
-        // Clone new repository
-        clone_new_repo(url, &repo_path, fetch_options)
-    }
+    sync_to_remote_branch(&repo, branch, ssh_key)?;
+    Ok(repo)
 }
 
-/// Fetch changes for an existing repository
-fn fetch_existing_repo(
-    repo: &Repository,
-    fetch_options: &mut FetchOptions,
-    branch: &str,
-) -> Result<(), GitError> {
-    info!(
-        "Fetching changes for existing repository: {}",
-        &repo.path().display()
-    );
+/// Fetch `branch` and hard-reset to it. Local clones are only a cache, so the
+/// remote always wins: this also covers force-pushed branches and clones whose
+/// default branch is not the observed one.
+fn sync_to_remote_branch(repo: &Repository, branch: &str, ssh_key: &str) -> Result<(), GitError> {
+    info!("Fetching {} for: {}", branch, &repo.path().display());
 
-    // Find the origin remote
-    let mut remote = repo.find_remote("origin")?;
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    repo.find_remote("origin")?
+        .fetch(&[refspec], Some(&mut fetch_options(ssh_key)), None)?;
 
-    // Fetch all branches
-    let refs = &[format!(
-        "refs/heads/{}:refs/remotes/origin/{}",
-        branch, branch
-    )];
-
-    remote.fetch(refs, Some(fetch_options), None)?;
-
-    Ok(())
-}
-
-/// Clone a new repository
-fn clone_new_repo(
-    url: &str,
-    local_path: &Path,
-    fetch_options: FetchOptions,
-) -> Result<Repository, GitError> {
-    info!("Cloning repository from: {}", &url);
-    // Prepare repository builder
-    let mut repo_builder = RepoBuilder::new();
-    repo_builder.fetch_options(fetch_options);
-
-    // Clone the repository
-    repo_builder.clone(url, local_path)
-}
-
-/// Pull (merge) changes into the current branch
-fn pull_repo(repo: &Repository, branch: &str) -> Result<(), GitError> {
-    info!(
-        "Pulling changes into the current branch: {}/{}",
-        &repo.path().display(),
-        &branch
-    );
-
-    // Find remote branch
-    let remote_branch_name = format!("remotes/origin/{}", branch);
-
-    info!(
-        "Merging changes from remote branch: {}/{}",
-        &repo.path().display(),
-        &remote_branch_name
-    );
-
-    // Annotated commit for merge
-    let fetch_head = repo.find_reference("FETCH_HEAD")?;
-    let fetch_commit = repo.reference_to_annotated_commit(&fetch_head)?;
-
-    // Perform merge analysis
-    let (merge_analysis, _) = repo.merge_analysis(&[&fetch_commit])?;
-
-    info!(
-        "Merge analysis for {}, result: {:?}",
-        &repo.path().display(),
-        merge_analysis
-    );
-
-    if merge_analysis.is_fast_forward() {
-        let refname = format!("refs/remotes/origin/{}", branch);
-        let mut reference = repo.find_reference(&refname)?;
-        reference.set_target(fetch_commit.id(), "Fast-Forward")?;
-        repo.set_head(&refname)?;
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))?;
-
-        Ok(())
-    } else if merge_analysis.is_normal() {
-        let head_commit = repo.reference_to_annotated_commit(&repo.head()?)?;
-        normal_merge(repo, &head_commit, &fetch_commit)?;
-
-        Ok(())
-    } else if merge_analysis.is_up_to_date() {
-        info!("Repository is up to date: {}", &repo.path().display());
-        Ok(())
-    } else {
-        Err(GitError::from_str("Unsupported merge analysis case"))
-    }
+    let commit = repo
+        .find_reference(&format!("refs/remotes/origin/{branch}"))?
+        .peel_to_commit()?;
+    repo.reset(commit.as_object(), ResetType::Hard, None)
 }
 
 #[tracing::instrument(name = "stage_and_push_changes", skip(repo, ssh_key), fields())]
@@ -206,9 +128,7 @@ pub fn stage_and_push_changes(
     // Stage all changes (equivalent to git add .)
     let mut index = repo.index()?;
     if index.has_conflicts() {
-        warn!("Merge conflicts detected for {}", &repo.path().display());
-        repo.checkout_index(Some(&mut index), None)?;
-        return Ok(());
+        return Err(GitError::from_str("Index has unresolved merge conflicts"));
     }
 
     index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)?;
@@ -253,6 +173,14 @@ pub fn stage_and_push_changes(
     // Prepare push credentials
     let mut callbacks = RemoteCallbacks::new();
     callbacks.prepare_callbacks(ssh_key.to_string());
+    // A ref refused by the server (protected branch, hook) is only reported
+    // here; `push` itself still returns Ok.
+    callbacks.push_update_reference(|reference, rejection| match rejection {
+        Some(reason) => Err(GitError::from_str(&format!(
+            "Remote rejected {reference}: {reason}"
+        ))),
+        None => Ok(()),
+    });
 
     // Prepare push options
     let mut push_options = git2::PushOptions::new();
@@ -273,13 +201,15 @@ pub fn stage_and_push_changes(
 }
 
 #[tracing::instrument(name = "clone_repo", skip(ssh_key), fields())]
-pub fn clone_repo(url: &str, local_path: &str, branch: &str, ssh_key: &str) {
-    let repo_path = PathBuf::from(local_path);
-
-    match clone_or_update_repo(url, repo_path, branch, ssh_key) {
-        Ok(_) => info!("Repository successfully updated: {}", &local_path),
-        Err(e) => error!("Error updating repository: {}", e),
-    }
+pub fn clone_repo(
+    url: &str,
+    local_path: &str,
+    branch: &str,
+    ssh_key: &str,
+) -> Result<(), GitError> {
+    clone_or_update_repo(url, PathBuf::from(local_path), branch, ssh_key)?;
+    info!("Repository successfully updated: {}", &local_path);
+    Ok(())
 }
 
 #[tracing::instrument(name = "commit_changes", skip(ssh_key), fields())]
@@ -294,84 +224,26 @@ pub fn commit_changes(
     stage_and_push_changes(&manifest_repo, commit_message, branch, ssh_key)
 }
 
-#[tracing::instrument(name = "get_latest_commit", skip(ssh_key), fields())]
+/// Commit SHA at the tip of the already fetched `origin/<branch>`.
+#[tracing::instrument(name = "get_latest_commit", fields())]
 pub fn get_latest_commit(
     repo_path: &Path,
     branch: &str,
     tag_type: &str,
-    ssh_key: &str,
-) -> Result<String, git2::Error> {
+) -> Result<String, GitError> {
     let repo = Repository::open(repo_path)?;
+    let sha = repo
+        .find_reference(&format!("refs/remotes/origin/{branch}"))?
+        .peel_to_commit()?
+        .id()
+        .to_string();
+    info!("Found commit: {} in branch {}", sha, branch);
 
-    debug!("Available branches:");
-    for branch in repo.branches(None)? {
-        let (branch, branch_type) = branch?;
-        debug!(
-            "{} ({:?})",
-            branch.name()?.unwrap_or("invalid utf-8"),
-            branch_type
-        );
+    match tag_type {
+        "short" => Ok(sha[..7].to_string()),
+        "long" => Ok(sha),
+        _ => Err(GitError::from_str(
+            "Invalid tag_type. Must be 'short' or 'long'",
+        )),
     }
-
-    debug!("Available remotes:");
-    for remote_name in repo.remotes()?.iter() {
-        debug!("{}", remote_name.ok().flatten().unwrap_or("invalid utf-8"));
-    }
-
-    // Create fetch options with verbose progress
-    let mut fetch_opts = FetchOptions::new();
-
-    let mut callbacks = RemoteCallbacks::new();
-    callbacks.prepare_callbacks(ssh_key.to_string());
-
-    fetch_opts.remote_callbacks(callbacks);
-
-    // Get the remote, with explicit error handling
-    let mut remote = repo.find_remote("origin").map_err(|e| {
-        error!("Error finding remote 'origin': {}", e);
-        e
-    })?;
-
-    // Fetch the latest changes, including all branches
-    info!("Fetching updates for: {}", &repo_path.display());
-    remote
-        .fetch(
-            &[format!("refs/remotes/origin/{}", &branch)],
-            Some(&mut fetch_opts),
-            None,
-        )
-        .map_err(|e| {
-            error!("Error during fetch: {}", e);
-            e
-        })?;
-
-    // Try different branch name variations
-    let branch_names = [format!("refs/remotes/origin/{}", &branch)];
-
-    for branch_name in &branch_names {
-        info!("Trying to find branch: {}", branch_name);
-
-        match repo.find_reference(branch_name) {
-            Ok(reference) => {
-                let commit = reference.peel_to_commit()?;
-                let commit_id = commit.id();
-
-                // Convert the commit ID to the appropriate format
-                info!("Found commit: {} in branch {}", commit_id, branch_name);
-                match tag_type {
-                    "short" => return Ok(commit_id.to_string()[..7].to_string()),
-                    "long" => return Ok(commit_id.to_string()),
-                    _ => Err(git2::Error::from_str(
-                        "Invalid tag_type. Must be 'short' or 'long'",
-                    )),
-                }?;
-            }
-            Err(e) => error!("Could not find reference {}: {}", branch_name, e),
-        }
-    }
-
-    // If we get here, we couldn't find the branch
-    Err(git2::Error::from_str(
-        format!("Could not find {} branch in any expected location", branch).as_str(),
-    ))
 }

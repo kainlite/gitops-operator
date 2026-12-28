@@ -7,3 +7,4 @@ tests/default_**
 .git
 migration.txt
 .claude
+graft/

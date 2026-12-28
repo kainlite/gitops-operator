@@ -1,8 +1,10 @@
-use crate::files::{current_image_tag, needs_patching, patch_deployment};
+use crate::files::{
+    current_image_tag, image_matches, needs_patching, patch_deployment, split_image,
+};
 use crate::git::{clone_repo, commit_changes, get_latest_commit};
 use crate::github::GitHubBuildChecker;
 use crate::notifications::HttpNotificationSender;
-use crate::registry::RegistryCheckerFactory;
+use crate::registry::{RegistryCheckerFactory, registry_host};
 use crate::secrets::K8sSecretProvider;
 use crate::traits::{
     BuildStatus, BuildStatusChecker, ImageChecker, ImageCheckerFactory, NotificationSender,
@@ -17,11 +19,23 @@ use kube::ResourceExt;
 use kube::runtime::reflector;
 use std::collections::BTreeMap;
 use std::fs::remove_dir_all;
-use std::path::Path;
-use std::sync::Arc;
-use tracing::{error, info, warn};
+use std::path::{Component, Path};
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Mutex;
+use tracing::{Instrument, error, info, warn};
 
 type Cache = reflector::Store<Deployment>;
+
+/// Passes share on-disk clones, so only one may run at a time.
+static RECONCILE_LOCK: LazyLock<Arc<Mutex<()>>> = LazyLock::new(Default::default);
+
+/// Run blocking git work off the async runtime. In-cluster the CPU limit leaves
+/// a single worker thread, so blocking it would stall the `/health` probe.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, git2::Error> + Send + 'static,
+) -> anyhow::Result<T> {
+    Ok(tokio::task::spawn_blocking(work).await??)
+}
 
 /// What the operator did (or could not do) for a deployment in a reconcile pass.
 #[derive(serde::Serialize, Clone, Debug, PartialEq)]
@@ -138,14 +152,7 @@ pub fn build_container_image(registry_url: &str, image_name: &str) -> String {
         return image_name.to_string();
     }
 
-    // Extract hostname from registry URL (e.g. "https://ghcr.io" -> "ghcr.io")
-    let host = registry_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or("");
+    let host = registry_host(registry_url);
 
     if host.is_empty() {
         return image_name.to_string();
@@ -159,6 +166,15 @@ pub fn build_container_image(registry_url: &str, image_name: &str) -> String {
     }
 
     format!("{}/{}", host, image_name)
+}
+
+/// Repository path to query in the registry API: `image_name` without the
+/// registry host, which users may include (e.g. `ghcr.io/kainlite/tr`).
+pub fn registry_repository<'a>(registry_url: &str, image_name: &'a str) -> &'a str {
+    image_name
+        .strip_prefix(registry_host(registry_url))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(image_name)
 }
 
 /// Processor for handling deployment reconciliation with injectable dependencies
@@ -274,45 +290,37 @@ impl DeploymentProcessor {
 
         // Start process
         info!("Performing reconciliation for: {}", &entry.name);
-        let app_repo_path = format!("/tmp/app-{}-{}/", &entry.name, &entry.config.observe_branch);
-        let manifest_repo_path = format!(
-            "/tmp/manifest-{}-{}/",
-            &entry.name, &entry.config.observe_branch
-        );
+        let app_repo_path = entry.checkout_path("app");
+        let manifest_repo_path = entry.checkout_path("manifest");
 
-        // Create concurrent clone operations
         info!("Cloning repositories for: {}", &entry.name);
-        let app_clone = {
-            let repo = entry.config.app_repository.clone();
-            let path = app_repo_path.clone();
+        let sync = |url: &str, path: &str| {
+            let (url, path) = (url.to_string(), path.to_string());
             let branch = entry.config.observe_branch.clone();
-            let ssh_key_secret = ssh_key_secret.clone();
-            tokio::task::spawn_blocking(move || clone_repo(&repo, &path, &branch, &ssh_key_secret))
+            let ssh_key = ssh_key_secret.clone();
+            run_blocking(move || clone_repo(&url, &path, &branch, &ssh_key))
         };
-
-        let manifest_clone = {
-            let repo = entry.config.manifest_repository.clone();
-            let path = manifest_repo_path.clone();
-            let branch = entry.config.observe_branch.clone();
-            let ssh_key_secret = ssh_key_secret.clone();
-            tokio::task::spawn_blocking(move || clone_repo(&repo, &path, &branch, &ssh_key_secret))
-        };
-
-        // Wait for both clones to complete
-        if let Err(e) = tokio::try_join!(app_clone, manifest_clone) {
-            error!("Failed to clone repositories: {:?}", e);
+        let (app_sync, manifest_sync) = tokio::join!(
+            sync(&entry.config.app_repository, &app_repo_path),
+            sync(&entry.config.manifest_repository, &manifest_repo_path),
+        );
+        for (repository, result) in [
+            (&entry.config.app_repository, app_sync),
+            (&entry.config.manifest_repository, manifest_sync),
+        ] {
+            if let Err(e) = result {
+                let message = format!("Failed to sync repository {}: {:#}", repository, e);
+                error!("{}", message);
+                return ReconcileResult::failure(entry, message);
+            }
         }
 
-        // Find the latest remote head
         info!("Getting latest commit for: {}", &entry.name);
-        let new_sha = get_latest_commit(
+        let new_sha = match get_latest_commit(
             Path::new(&app_repo_path),
             &entry.config.observe_branch,
             &entry.config.tag_type,
-            &ssh_key_secret,
-        );
-
-        let new_sha = match new_sha {
+        ) {
             Ok(sha) => sha,
             Err(e) => {
                 error!("Failed to get latest SHA: {:?}", e);
@@ -323,12 +331,39 @@ impl DeploymentProcessor {
             }
         };
 
-        let deployment_path = format!("{}/{}", &manifest_repo_path, &entry.config.deployment_path);
+        let relative_path = entry.config.deployment_path.trim_start_matches('/');
+        if Path::new(relative_path)
+            .components()
+            .any(|c| c == Component::ParentDir)
+        {
+            let message = format!(
+                "deployment_path '{}' must stay inside the manifests repository",
+                entry.config.deployment_path
+            );
+            error!("{}", message);
+            return ReconcileResult::failure(entry, message);
+        }
+        let deployment_path = format!("{}/{}", manifest_repo_path, relative_path);
 
-        if !needs_patching(&deployment_path, &new_sha).unwrap_or(false) {
-            let message = format!("Deployment {} is up to date at {}", &entry.name, &new_sha);
-            info!("{}", message);
-            return ReconcileResult::success(entry, Action::UpToDate, None, Some(new_sha), message);
+        match needs_patching(&deployment_path, &container_image, &new_sha) {
+            Ok(true) => {}
+            Ok(false) => {
+                let message = format!("Deployment {} is up to date at {}", entry.name, new_sha);
+                info!("{}", message);
+                return ReconcileResult::success(
+                    entry,
+                    Action::UpToDate,
+                    None,
+                    Some(new_sha),
+                    message,
+                );
+            }
+            Err(e) => {
+                let message = format!("Failed to inspect deployment {}: {:#}", entry.name, e);
+                self.notify(&endpoint, &message).await;
+                error!("{}", message);
+                return ReconcileResult::failure(entry, message);
+            }
         }
 
         info!("Checking image: {}", &container_image);
@@ -339,7 +374,7 @@ impl DeploymentProcessor {
             if !image_found {
                 let message = format!(
                     ":x: image {}:{} not found in registry after waiting for build",
-                    &container_image, &new_sha
+                    container_image, new_sha
                 );
                 self.notify(&endpoint, &message).await;
                 error!("{}", message);
@@ -357,7 +392,7 @@ impl DeploymentProcessor {
             let _ = remove_dir_all(&manifest_repo_path);
             let message = format!(
                 "Failed to patch deployment {} to version {}: {:#}",
-                &entry.name, &new_sha, e
+                entry.name, new_sha, e
             );
             self.notify(&endpoint, &message).await;
             error!("{}", message);
@@ -365,15 +400,16 @@ impl DeploymentProcessor {
         }
         info!("File patched successfully for: {}", &entry.name);
 
-        if let Err(e) = commit_changes(
-            &manifest_repo_path,
-            &entry.config.observe_branch,
-            &ssh_key_secret,
-        ) {
+        let pushed = {
+            let path = manifest_repo_path.clone();
+            let branch = entry.config.observe_branch.clone();
+            run_blocking(move || commit_changes(&path, &branch, &ssh_key_secret)).await
+        };
+        if let Err(e) = pushed {
             let _ = remove_dir_all(&manifest_repo_path);
             let message = format!(
                 "Failed to commit changes for {} (version {}): {:#}",
-                &entry.name, &new_sha, e
+                entry.name, new_sha, e
             );
             self.notify(&endpoint, &message).await;
             error!("{}", message);
@@ -383,7 +419,7 @@ impl DeploymentProcessor {
 
         let message = format!(
             "Deployment {} patched successfully to version {}",
-            &entry.name, &new_sha
+            entry.name, new_sha
         );
         self.notify(&endpoint, &message).await;
         info!("{}", message);
@@ -452,6 +488,18 @@ impl DeploymentProcessor {
         }
     }
 
+    /// A failed lookup counts as "not found" so an unverified image is never
+    /// rolled out, but is logged because it usually means bad credentials.
+    async fn image_exists(&self, checker: &dyn ImageChecker, repository: &str, tag: &str) -> bool {
+        match checker.check_image(repository, tag).await {
+            Ok(found) => found,
+            Err(e) => {
+                error!("Failed to check image {}:{}: {:#}", repository, tag, e);
+                false
+            }
+        }
+    }
+
     /// Wait for an image to appear in the registry, optionally checking GitHub build status.
     /// Returns true if the image was found, false otherwise.
     async fn wait_for_image(
@@ -467,12 +515,10 @@ impl DeploymentProcessor {
         const BACKOFF_MULTIPLIER: u64 = 2;
         const MAX_DELAY_SECS: u64 = 60;
 
+        let repository = registry_repository(registry_url, &entry.config.image_name);
+
         // First check: is the image already available?
-        if checker
-            .check_image(&entry.config.image_name, sha)
-            .await
-            .unwrap_or(false)
-        {
+        if self.image_exists(checker, repository, sha).await {
             return true;
         }
 
@@ -535,7 +581,7 @@ impl DeploymentProcessor {
                             ":hourglass: Build {} for {}/{} (SHA: {}), retrying in {}s (attempt {}/{})",
                             status_str,
                             registry_url,
-                            &entry.config.image_name,
+                            entry.config.image_name,
                             sha,
                             delay_secs,
                             attempt,
@@ -549,11 +595,7 @@ impl DeploymentProcessor {
                     tokio::time::sleep(tokio::time::Duration::from_secs(delay_secs)).await;
 
                     // Check registry again after waiting
-                    if checker
-                        .check_image(&entry.config.image_name, sha)
-                        .await
-                        .unwrap_or(false)
-                    {
+                    if self.image_exists(checker, repository, sha).await {
                         info!("Image found after {} retries", attempt);
                         return true;
                     }
@@ -565,7 +607,7 @@ impl DeploymentProcessor {
                     if let Some(ep) = endpoint {
                         let message = format!(
                             ":x: Build failed for {}/{} (SHA: {}), image will not be available",
-                            registry_url, &entry.config.image_name, sha
+                            registry_url, entry.config.image_name, sha
                         );
                         if let Err(e) = self.notification_sender.send(&message, ep).await {
                             warn!("Failed to send notification: {:?}", e);
@@ -669,8 +711,8 @@ impl Config {
 }
 
 /// Pick the container the operator should track in a (possibly multi-container)
-/// pod: the first container whose image reference contains `image_name` (the
-/// same match the patcher uses), falling back to the first container. Returns
+/// pod: the first container running `image_name` (the same match the patcher
+/// uses), falling back to the first container. Returns
 /// its image reference without the tag, and the tag (`latest` if untagged).
 fn select_container(containers: &[Container], image_name: &str) -> Option<(String, String)> {
     let target = containers
@@ -678,16 +720,12 @@ fn select_container(containers: &[Container], image_name: &str) -> Option<(Strin
         .find(|c| {
             c.image
                 .as_deref()
-                .is_some_and(|img| img.contains(image_name))
+                .is_some_and(|img| image_matches(img, image_name))
         })
         .or_else(|| containers.first())?;
 
-    let img = target.image.as_ref()?;
-    match *img.splitn(2, ':').collect::<Vec<_>>().as_slice() {
-        [c, v] => Some((c.to_owned(), v.to_owned())),
-        [c] => Some((c.to_owned(), "latest".to_owned())),
-        _ => None,
-    }
+    let (repository, tag) = split_image(target.image.as_deref()?);
+    Some((repository.to_owned(), tag.unwrap_or("latest").to_owned()))
 }
 
 impl Entry {
@@ -700,7 +738,7 @@ impl Entry {
 
         // Select the tracked container by image_name so multi-container pods are
         // handled correctly, then derive its current image reference and tag.
-        let tpl = d.spec.as_ref()?.template.spec.as_ref()?;
+        let tpl = d.spec.template.spec.as_ref()?;
         let (container, version) = select_container(&tpl.containers, &config.image_name)?;
 
         info!("Processing: {}/{}", &namespace, &name);
@@ -713,6 +751,18 @@ impl Entry {
             version,
             config,
         })
+    }
+
+    /// Local clone location. Kubernetes names cannot contain `_`, so entries
+    /// from different namespaces never share a directory.
+    pub fn checkout_path(&self, kind: &str) -> String {
+        format!(
+            "/tmp/{}_{}_{}_{}",
+            kind,
+            self.namespace,
+            self.name,
+            self.config.observe_branch.replace('/', "_")
+        )
     }
 
     /// Process deployment using the production dependencies
@@ -730,7 +780,23 @@ impl Entry {
         processor.process(self).await
     }
 
+    /// Run one reconcile pass at a time. The pass is detached from the request:
+    /// waiting for a build outlives the probe timeout, and a dropped connection
+    /// must not abandon it halfway.
     pub async fn reconcile(AxumState(store): AxumState<Cache>) -> Json<Vec<ReconcileResult>> {
+        let guard = RECONCILE_LOCK.clone().lock_owned().await;
+        let pass = async move {
+            let _guard = guard;
+            Self::reconcile_all(store).await
+        };
+
+        match tokio::spawn(pass.in_current_span()).await {
+            Ok(results) => Json(results),
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
+    }
+
+    async fn reconcile_all(store: Cache) -> Vec<ReconcileResult> {
         tracing::info!("Starting reconciliation");
 
         let data: Vec<_> = store.state().iter().filter_map(|d| Entry::new(d)).collect();
@@ -745,7 +811,7 @@ impl Entry {
                     &entry,
                     format!(
                         "Deployment {} is disabled (gitops.operator.enabled=false)",
-                        &entry.name
+                        entry.name
                     ),
                 ));
                 continue;
@@ -756,8 +822,7 @@ impl Entry {
 
         let mut results = future::join_all(handles).await;
         results.extend(skipped);
-
-        Json(results)
+        results
     }
 }
 

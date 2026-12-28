@@ -19,19 +19,26 @@ pass is triggered by an HTTP `GET /reconcile` (wired to a readiness check, hence
 carries the required `gitops.operator.*` annotations and has `enabled: true`, it:
 
 1. Loads the SSH key and any optional registry, notification, and GitHub-token secrets.
-2. Clones (or fast-forward updates) both the **app** repository and the **manifests** repository on the configured
-   `observe_branch` (default `master`).
+2. Clones (or updates) both the **app** repository and the **manifests** repository on the configured
+   `observe_branch` (default `master`). Local clones are a cache and are always reset to the remote branch.
 3. Reads the latest commit SHA from the app repository (full 40-char or 7-char, per `tag_type`).
-4. Compares it against the image tag in the manifest's `deployment_path`. If they already match, the deployment is
+4. Compares it against the tag of the containers running `image_name` in the manifest's `deployment_path`. If they already match, the deployment is
    reported as `up_to_date` and left untouched.
 5. Otherwise, optionally waits for the image to appear in the registry, using GitHub Actions build status (when a token
    is configured) to retry with exponential backoff while the build is still running.
-6. Patches the image tag in the manifest, commits, and pushes back to the manifests repository on `observe_branch`.
+6. Patches the image tag in the manifest (the registry and repository are kept as written), commits, and pushes back to the manifests repository on `observe_branch`.
 7. Optionally sends Slack-formatted notifications along the way.
 
 Your CD tool (Argo CD in my case) then rolls out the new image because the manifests repository changed. The operator
 never deploys directly; git remains the source of truth. Each deployment's outcome is returned in the structured
 [`/reconcile` response](#api).
+
+Only one reconcile pass runs at a time, and a pass keeps going if the HTTP client that triggered it disconnects, so a
+probe timeout while waiting for a build does not abandon the update. A repository that cannot be synced, or a
+`deployment_path` that cannot be read, is reported as `failed`.
+
+`deployment_path` must be a single-document YAML file containing a `Deployment`. It is rewritten when the tag changes,
+so comments in that file are not preserved.
 
 ## Article
 You can [read](https://segfault.pw/en/blog/create-your-own-gitops-controller-with-rust) or watch the video here (coming soon tm)... 
@@ -106,7 +113,7 @@ spec:
     gitops.operator.app_repository       # Application repository, SSH format (git@host:owner/repo.git)
     gitops.operator.manifest_repository  # Manifests repository, SSH format (git@host:owner/repo.git)
     gitops.operator.deployment_path      # Path to the deployment file inside the manifests repository
-    gitops.operator.image_name           # Image name the operator looks for and patches (e.g. kainlite/gitops-operator)
+    gitops.operator.image_name           # Image to track, with or without the registry host (e.g. kainlite/gitops-operator)
     gitops.operator.ssh_key_name         # Name of the secret containing the SSH key
     gitops.operator.ssh_key_namespace    # Namespace of the secret containing the SSH key
 
@@ -156,7 +163,11 @@ For GHCR (GitHub Container Registry):
 echo $GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
 kubectl -n gitops-operator create secret docker-registry regcred --from-file=/home/user/.docker/config.json
 ```
-Then set `gitops.operator.registry_secret_url: 'https://ghcr.io'` in your deployment annotations.
+Then set `gitops.operator.registry_secret_url: 'https://ghcr.io'` in your deployment annotations. Without it the operator
+looks for Docker Hub credentials, finds none, and patches the manifest **without checking that the image exists**.
+
+Once the credentials are found the check is enforced: if the image is missing, or the registry rejects the credentials,
+the deployment is reported as `failed` and the manifest is left alone.
 
 ### Enable GitHub Actions build status checks
 When an image is not found in the registry, the operator can check GitHub Actions to determine if a build is still

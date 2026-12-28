@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use gitops_operator::files::{current_image_tag, needs_patching, patch_deployment};
+    use gitops_operator::files::{
+        current_image_tag, image_matches, needs_patching, patch_deployment, split_image,
+    };
     use std::fs;
     use tempfile::TempDir;
 
@@ -37,7 +39,7 @@ spec:
         let yaml_content = create_test_deployment("test-image:old-sha");
         fs::write(&file_path, yaml_content).unwrap();
 
-        let result = needs_patching(file_path.to_str().unwrap(), "new-sha").unwrap();
+        let result = needs_patching(file_path.to_str().unwrap(), "test-image", "new-sha").unwrap();
 
         assert!(result, "Should need patching when SHA is different");
     }
@@ -51,7 +53,7 @@ spec:
         let yaml_content = create_test_deployment("test-image:new-sha");
         fs::write(&file_path, yaml_content).unwrap();
 
-        let result = needs_patching(file_path.to_str().unwrap(), "new-sha").unwrap();
+        let result = needs_patching(file_path.to_str().unwrap(), "test-image", "new-sha").unwrap();
 
         assert!(!result, "Should not need patching when SHA is the same");
     }
@@ -160,8 +162,7 @@ spec:
         let yaml_content = create_test_deployment("test-image:abc1234");
         fs::write(&file_path, yaml_content).unwrap();
 
-        let tag = current_image_tag(file_path.to_str().unwrap(), "nonexistent").unwrap();
-        assert_eq!(tag, None);
+        assert!(current_image_tag(file_path.to_str().unwrap(), "nonexistent").is_err());
     }
 
     #[test]
@@ -202,5 +203,116 @@ spec:
             updated.contains("fluentd:v1.16"),
             "sidecar container must be left unchanged"
         );
+    }
+
+    fn write_manifest(content: &str) -> (TempDir, String) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("deployment.yaml");
+        fs::write(&path, content).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        (dir, path)
+    }
+
+    /// The manifests of the deployments the operator manages in production must
+    /// change in the image tag and nowhere else.
+    #[test]
+    fn test_patch_production_manifests_only_changes_the_tag() {
+        let new_sha = "0123456789abcdef0123456789abcdef01234567";
+        for (manifest, image_name, old_image) in [
+            (
+                include_str!("fixtures/gitops-operator-deployment.yaml"),
+                "ghcr.io/kainlite/gitops-operator",
+                "ghcr.io/kainlite/gitops-operator:ed55fd2cd4563beae6c9d65d0780b06d7aca5b17",
+            ),
+            // Without registry_secret_url the operator only knows the bare name.
+            (
+                include_str!("fixtures/gitops-operator-deployment.yaml"),
+                "kainlite/gitops-operator",
+                "ghcr.io/kainlite/gitops-operator:ed55fd2cd4563beae6c9d65d0780b06d7aca5b17",
+            ),
+            (
+                include_str!("fixtures/tr-deployment.yaml"),
+                "ghcr.io/kainlite/tr",
+                "ghcr.io/kainlite/tr:4d7635680f38be7c2c056bbee859e3b432dc59ef",
+            ),
+        ] {
+            let (_dir, path) = write_manifest(manifest);
+            assert!(needs_patching(&path, image_name, new_sha).unwrap());
+            patch_deployment(&path, image_name, new_sha).unwrap();
+
+            let new_image = format!("{}:{new_sha}", split_image(old_image).0);
+            assert!(manifest.contains(old_image));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                manifest.replace(old_image, &new_image)
+            );
+            assert!(!needs_patching(&path, image_name, new_sha).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_patch_keeps_fields_unknown_to_the_kubernetes_types() {
+        let (_dir, path) = write_manifest(&create_test_deployment(
+            "test-image:old\n        someFutureField: keep-me",
+        ));
+        patch_deployment(&path, "test-image", "new").unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("test-image:new"), "{updated}");
+        assert!(updated.contains("someFutureField: keep-me"), "{updated}");
+    }
+
+    #[test]
+    fn test_patch_ignores_containers_with_a_similar_image_name() {
+        let manifest = r#"apiVersion: apps/v1
+kind: Deployment
+spec:
+  template:
+    spec:
+      containers:
+      - name: worker
+        image: ghcr.io/org/app-worker:new
+      - name: app
+        image: ghcr.io/org/app:old
+"#;
+        let (_dir, path) = write_manifest(manifest);
+        // The worker already carrying the tag must not hide the outdated app.
+        assert!(needs_patching(&path, "ghcr.io/org/app", "new").unwrap());
+        patch_deployment(&path, "ghcr.io/org/app", "new").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            manifest.replace("org/app:old", "org/app:new")
+        );
+    }
+
+    #[test]
+    fn test_needs_patching_reports_unusable_manifests() {
+        assert!(needs_patching("nonexistent.yaml", "test-image", "new").is_err());
+
+        let (_dir, path) = write_manifest("kind: Service\n");
+        assert!(needs_patching(&path, "test-image", "new").is_err());
+
+        let (_dir, path) = write_manifest(&create_test_deployment("other:old"));
+        assert!(needs_patching(&path, "test-image", "new").is_err());
+    }
+
+    #[test]
+    fn test_split_image() {
+        assert_eq!(split_image("app"), ("app", None));
+        assert_eq!(split_image("org/app:v1"), ("org/app", Some("v1")));
+        assert_eq!(split_image("host:5000/app"), ("host:5000/app", None));
+        assert_eq!(
+            split_image("host:5000/app:v1"),
+            ("host:5000/app", Some("v1"))
+        );
+        assert_eq!(split_image("app:v1@sha256:abcd"), ("app", Some("v1")));
+    }
+
+    #[test]
+    fn test_image_matches_whole_path_segments() {
+        assert!(image_matches("ghcr.io/org/app:v1", "org/app"));
+        assert!(image_matches("org/app", "org/app"));
+        assert!(!image_matches("ghcr.io/org/app-worker:v1", "org/app"));
+        assert!(!image_matches("ghcr.io/my-org/app:v1", "org/app"));
+        assert!(!image_matches("org/app:v1", "ghcr.io/org/app"));
     }
 }
