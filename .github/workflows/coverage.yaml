@@ -21,11 +21,7 @@ jobs:
           kubectl create secret generic ssh-key -n myns --from-file=ssh-privatekey=/tmp/id_rsa
 
       - name: Install Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          target: x86_64-unknown-linux-gnu
-          override: true
+        uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 

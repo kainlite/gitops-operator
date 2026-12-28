@@ -50,4 +50,4 @@ updates:
           - tracing*
       rest:
         patterns:
-          - .*
+          - "*"

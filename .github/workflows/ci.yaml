@@ -32,7 +32,7 @@ jobs:
       - name: Prepare
         run: |
           platform=${{ matrix.platform }}
-          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
 
@@ -62,7 +62,7 @@ jobs:
           key: ${{ runner.os }}-${{ env.PLATFORM_PAIR }}-build-cache-${{ hashFiles('**/Cargo.toml') }}
 
       - name: inject rust-build-cache into docker
-        uses: overmindtech/buildkit-cache-dance/inject@main
+        uses: overmindtech/buildkit-cache-dance/inject@bc3cec99367b7671a0f1b6f1871defa13eeb29fd
         with:
           cache-source: rust-build-cache
 
@@ -112,7 +112,7 @@ jobs:
           retention-days: 1
 
       - name: extract rust-build-cache from docker
-        uses: overmindtech/buildkit-cache-dance/extract@main
+        uses: overmindtech/buildkit-cache-dance/extract@bc3cec99367b7671a0f1b6f1871defa13eeb29fd
         with:
           cache-source: rust-build-cache
 
@@ -155,4 +155,6 @@ jobs:
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
+          # The tag and digest lists have to be split into separate arguments.
+          # shellcheck disable=SC2046
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
